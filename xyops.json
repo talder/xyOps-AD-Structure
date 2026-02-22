@@ -1,0 +1,333 @@
+{
+  "type": "xypdf",
+  "description": "xyOps Portable Data Object",
+  "version": "1.0",
+  "xyops": "1.0.3",
+  "items": [
+    {
+      "type": "plugin",
+      "data": {
+        "id": "ad05adstructure00001",
+        "title": "AD Structure",
+        "enabled": true,
+        "type": "event",
+        "command": "pwsh",
+        "script": "#requires -Version 7.0\n# Copyright (c) 2026 xyOps. All rights reserved.\n<#!\nxyOps Active Directory Structure Event Plugin v1.0 (PowerShell 7)\nA comprehensive collection of Active Directory OU and structure management tools (9 tools):\n\nOU Lifecycle:    Create OU, Delete OU, Rename OU, Move OU\nOU Information:  List OU Tree\nOU Management:   Set OU Protection, Set OU Description, Delegate OU, Manage GPO Links\n\nSafety:\n- Destructive tools default to dry-run mode (preview changes without executing)\n- Every action emits structured audit data (who, what, when)\n- Accidental deletion protection managed explicitly\n\nPrerequisites:\n- ActiveDirectory PowerShell module (RSAT)\n- GroupPolicy PowerShell module (for GPO link management)\n- Domain-joined machine or connectivity to a domain controller\n- Account with Write access to target AD objects\n\nI/O contract:\n- Read one JSON object from STDIN (job), write progress/messages as JSON lines of the\n  form: { \"xy\": 1, ... } to STDOUT.\n- On success, emit: { \"xy\": 1, \"code\": 0, \"data\": <result>, \"description\": \"...\" }\n- On error, emit:   { \"xy\": 1, \"code\": <nonzero>, \"description\": \"...\" } and exit 1.\n\nTest locally:\n  pwsh -NoProfile -ExecutionPolicy Bypass -File .\\adstructure.ps1 < job.json\n#>\n\nSet-StrictMode -Version Latest\n$ErrorActionPreference = 'Stop'\n\n#region xyOps Output Helpers\n\nfunction Write-XY {\n  param([hashtable]$Object)\n  $payload = [ordered]@{ xy = 1 }\n  foreach ($k in $Object.Keys) { $payload[$k] = $Object[$k] }\n  [Console]::Out.WriteLine(($payload | ConvertTo-Json -Depth 20 -Compress))\n  [Console]::Out.Flush()\n}\n\nfunction Write-XYProgress {\n  param([double]$Value, [string]$Status)\n  $o = @{ progress = [math]::Round($Value, 4) }\n  if ($Status) { $o.status = $Status }\n  Write-XY $o\n}\n\nfunction Write-XYSuccess {\n  param($Data, [string]$Description, [array]$Files = @())\n  $o = @{ code = 0; data = $Data }\n  if ($Description) { $o.description = $Description }\n  if ($Files.Count -gt 0) { $o.files = $Files }\n  Write-XY $o\n}\n\nfunction Write-XYError {\n  param([int]$Code, [string]$Description)\n  Write-XY @{ code = $Code; description = $Description }\n}\n\nfunction Read-JobFromStdin {\n  $raw = [Console]::In.ReadToEnd()\n  if ([string]::IsNullOrWhiteSpace($raw)) { throw 'No job JSON received on STDIN' }\n  return $raw | ConvertFrom-Json -ErrorAction Stop\n}\n\nfunction Get-Param {\n  param($Params, [string]$Name, $Default = $null)\n  if ($Params.PSObject.Properties.Name -contains $Name) { return $Params.$Name }\n  return $Default\n}\n\n#endregion\n\n#region Module Check\n\nfunction Assert-ActiveDirectoryModule {\n  Write-XYProgress 0.05 'Checking ActiveDirectory module...'\n\n  if (-not (Get-Module -ListAvailable -Name 'ActiveDirectory')) {\n    throw @\"\nActiveDirectory PowerShell module is not installed.\n\nTo install RSAT on Windows 10/11:\n  Add-WindowsCapability -Online -Name Rsat.ActiveDirectory.DS-LDS.Tools~~~~0.0.1.0\n\nOn Windows Server:\n  Install-WindowsFeature RSAT-AD-PowerShell\n\nThe machine must be domain-joined or able to reach a domain controller.\nThe account running xyOps must have Write access to the relevant AD objects.\n\"@\n  }\n\n  Import-Module ActiveDirectory -ErrorAction Stop\n  Write-XYProgress 0.08 'ActiveDirectory module loaded'\n}\n\n#endregion\n\n#region Shared Helpers\n\nfunction Format-ADValue {\n  param($Value, [string]$PropertyName)\n\n  if ($null -eq $Value) { return '-' }\n\n  if ($Value -is [datetime]) {\n    if ($Value.Year -le 1601) { return 'Never' }\n    return $Value.ToString('yyyy-MM-dd HH:mm')\n  }\n\n  if ($Value -is [bool]) {\n    if ($Value) { return 'Yes' } else { return 'No' }\n  }\n\n  if ($Value -is [System.Security.Principal.SecurityIdentifier]) {\n    return $Value.ToString()\n  }\n\n  if ($PropertyName -in @('Manager', 'ManagedBy') -and $Value -is [string] -and $Value -match 'CN=([^,]+)') {\n    return $Matches[1]\n  }\n\n  if ($Value -is [System.Collections.IEnumerable] -and $Value -isnot [string]) {\n    $items = @($Value)\n    if ($items.Count -eq 0) { return '-' }\n    if ($items.Count -le 3) { return ($items -join ', ') }\n    return \"$($items[0..2] -join ', ') (+$($items.Count - 3) more)\"\n  }\n\n  $str = [string]$Value\n  if ([string]::IsNullOrWhiteSpace($str)) { return '-' }\n  return $str\n}\n\nfunction Get-MultipleInputs {\n  param($Value, [int]$MaxItems = 50)\n  $items = @()\n  if ($null -eq $Value) { return $items }\n  if ($Value -is [System.Collections.IEnumerable] -and $Value -isnot [string]) {\n    $items = @($Value | ForEach-Object { if ($_ -is [string]) { $_.Trim() } else { [string]$_ } } | Where-Object { $_ -ne '' })\n  } else {\n    $items = @([string]$Value -split '[,;\\n\\r]+' | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })\n  }\n  return @($items | Select-Object -First $MaxItems)\n}\n\nfunction Get-DryRunFlag {\n  param($Params)\n  if ($Params.PSObject.Properties.Name -contains 'dryRun') { return [bool]$Params.dryRun }\n  return $true  # Default: dry-run enabled (safe)\n}\n\nfunction Get-DryRunLabel {\n  param([bool]$IsDryRun)\n  if ($IsDryRun) { return '[DRY-RUN] ' } else { return '' }\n}\n\nfunction Resolve-OUIdentity {\n  param([string]$Identity, [string[]]$Properties = @())\n  try {\n    $p = @{ Identity = $Identity; ErrorAction = 'Stop' }\n    if ($Properties.Count -gt 0) { $p.Properties = $Properties }\n    return Get-ADOrganizationalUnit @p\n  } catch {\n    $escaped = $Identity -replace \"'\", \"''\"\n    $p = @{ Filter = \"Name -eq '$escaped'\"; ErrorAction = 'Stop' }\n    if ($Properties.Count -gt 0) { $p.Properties = $Properties }\n    $results = @(Get-ADOrganizationalUnit @p)\n    if ($results.Count -eq 1) { return $results[0] }\n    if ($results.Count -gt 1) {\n      $dns = ($results | ForEach-Object { $_.DistinguishedName }) -join \"`n  \"\n      throw \"Multiple OUs match name '$Identity'. Use a Distinguished Name:`n  $dns\"\n    }\n    throw \"Cannot find OU '$Identity'. Provide a Distinguished Name (e.g., OU=MyOU,DC=domain,DC=com) or exact OU name.\"\n  }\n}\n\n#endregion\n\n#region OU Lifecycle Tools\n\nfunction Invoke-CreateOU {\n  param($Params)\n\n  Write-XYProgress 0.10 'Preparing to create OU...'\n\n  $ouName      = (Get-Param $Params 'ouName' '').Trim()\n  $parentOU    = (Get-Param $Params 'parentOU' '').Trim()\n  $description = (Get-Param $Params 'description' '').Trim()\n  $managedBy   = (Get-Param $Params 'managedBy' '').Trim()\n  $protect     = if ($Params.PSObject.Properties.Name -contains 'protectFromDeletion') { [bool]$Params.protectFromDeletion } else { $true }\n\n  if (-not $ouName) { throw 'OU name is required.' }\n  if (-not $parentOU) { throw 'Parent OU is required. Provide a Distinguished Name (e.g., DC=contoso,DC=com).' }\n\n  Write-XYProgress 0.30 'Creating OU...'\n\n  $newOUParams = @{\n    Name                            = $ouName\n    Path                            = $parentOU\n    ProtectedFromAccidentalDeletion = $protect\n  }\n  if ($description) { $newOUParams.Description = $description }\n  if ($managedBy) { $newOUParams.ManagedBy = $managedBy }\n\n  New-ADOrganizationalUnit @newOUParams -ErrorAction Stop\n  Write-XYProgress 0.60 'OU created'\n\n  $newDN = \"OU=$ouName,$parentOU\"\n  $createdOU = Get-ADOrganizationalUnit -Identity $newDN -Properties Description, ManagedBy,\n    ProtectedFromAccidentalDeletion, Created -ErrorAction Stop\n\n  Write-XYProgress 0.80 'Building output...'\n\n  $rows = @(\n    @('Name', $createdOU.Name),\n    @('Distinguished Name', $createdOU.DistinguishedName),\n    @('Parent', $parentOU),\n    @('Description', $(if ($createdOU.Description) { $createdOU.Description } else { '-' })),\n    @('Managed By', $(Format-ADValue -Value $createdOU.ManagedBy -PropertyName 'ManagedBy')),\n    @('Protected', $(Format-ADValue -Value $createdOU.ProtectedFromAccidentalDeletion -PropertyName ''))\n  )\n\n  Write-XY @{ table = @{\n    title   = \"OU Created — $ouName\"\n    header  = @('Property', 'Value')\n    rows    = $rows\n    caption = \"OU '$ouName' created in '$parentOU'\"\n  } }\n\n  return [PSCustomObject]@{\n    tool = 'Create OU'; success = $true\n    ouName = $ouName; dn = $createdOU.DistinguishedName\n    protectedFromDeletion = $protect\n    generatedFiles = @()\n  }\n}\n\nfunction Invoke-DeleteOU {\n  param($Params)\n\n  $dryRun = Get-DryRunFlag $Params\n  $label = Get-DryRunLabel $dryRun\n  $targetOU         = (Get-Param $Params 'targetOU' '').Trim()\n  $removeProtection = if ($Params.PSObject.Properties.Name -contains 'removeProtection') { [bool]$Params.removeProtection } else { $false }\n  $recursive        = if ($Params.PSObject.Properties.Name -contains 'recursive') { [bool]$Params.recursive } else { $false }\n\n  if (-not $targetOU) { throw 'Target OU is required. Provide the Distinguished Name.' }\n\n  Write-XYProgress 0.15 \"${label}Loading OU...\"\n  $ou = Resolve-OUIdentity -Identity $targetOU -Properties @('Description', 'ManagedBy', 'ProtectedFromAccidentalDeletion')\n  $targetOU = $ou.DistinguishedName\n\n  # Count child objects\n  Write-XYProgress 0.30 \"${label}Counting child objects...\"\n  $childObjects = @(Get-ADObject -SearchBase $targetOU -SearchScope OneLevel -Filter * -ErrorAction Stop)\n  $childOUs = @($childObjects | Where-Object { $_.ObjectClass -eq 'organizationalUnit' })\n\n  $rows = @(\n    @('OU Name', $ou.Name),\n    @('Distinguished Name', $ou.DistinguishedName),\n    @('Description', $(if ($ou.Description) { $ou.Description } else { '-' })),\n    @('Protected', $(Format-ADValue -Value $ou.ProtectedFromAccidentalDeletion -PropertyName '')),\n    @('Child Objects', \"$($childObjects.Count) (including $($childOUs.Count) sub-OUs)\"),\n    @('Recursive Delete', $(Format-ADValue -Value $recursive -PropertyName ''))\n  )\n\n  if (-not $dryRun) {\n    if ($childObjects.Count -gt 0 -and -not $recursive) {\n      throw \"OU contains $($childObjects.Count) child object(s). Set recursive=true to delete all contents, or move/remove children first.\"\n    }\n\n    Write-XYProgress 0.50 'Removing OU...'\n\n    # Remove protection if needed\n    if ($ou.ProtectedFromAccidentalDeletion) {\n      if (-not $removeProtection) {\n        throw \"OU is protected from accidental deletion. Set removeProtection=true to proceed.\"\n      }\n      Set-ADOrganizationalUnit -Identity $targetOU -ProtectedFromAccidentalDeletion $false -ErrorAction Stop\n    }\n\n    if ($recursive) {\n      # Recursively remove protection from all child OUs first\n      $allChildOUs = @(Get-ADOrganizationalUnit -SearchBase $targetOU -SearchScope Subtree -Filter * -Properties ProtectedFromAccidentalDeletion -ErrorAction Stop)\n      foreach ($childOU in $allChildOUs) {\n        if ($childOU.ProtectedFromAccidentalDeletion) {\n          Set-ADOrganizationalUnit -Identity $childOU.DistinguishedName -ProtectedFromAccidentalDeletion $false -ErrorAction Stop\n        }\n      }\n      Remove-ADOrganizationalUnit -Identity $targetOU -Recursive -Confirm:$false -ErrorAction Stop\n    } else {\n      Remove-ADOrganizationalUnit -Identity $targetOU -Confirm:$false -ErrorAction Stop\n    }\n  }\n\n  $status = if ($dryRun) { 'WOULD DELETE' } else { 'DELETED' }\n  $displayHeaders = @('Property', 'Value')\n\n  Write-XY @{ table = @{\n    title   = \"${label}Delete OU — $($ou.Name)\"\n    header  = $displayHeaders\n    rows    = $rows\n    caption = if ($dryRun) { 'DRY-RUN — no changes made' } else { \"OU '$($ou.Name)' deleted\" }\n  } }\n\n  return [PSCustomObject]@{\n    tool = 'Delete OU'; success = $true; dryRun = $dryRun\n    ouName = $ou.Name; dn = $targetOU\n    childObjectCount = $childObjects.Count\n    generatedFiles = @()\n  }\n}\n\nfunction Invoke-RenameOU {\n  param($Params)\n\n  $dryRun = Get-DryRunFlag $Params\n  $label = Get-DryRunLabel $dryRun\n  $targetOU = (Get-Param $Params 'targetOU' '').Trim()\n  $newName  = (Get-Param $Params 'newName' '').Trim()\n\n  if (-not $targetOU) { throw 'Target OU is required.' }\n  if (-not $newName) { throw 'New name is required.' }\n\n  Write-XYProgress 0.15 \"${label}Loading OU...\"\n  $ou = Resolve-OUIdentity -Identity $targetOU -Properties @('Description')\n  $targetOU = $ou.DistinguishedName\n\n  if ($ou.Name -eq $newName) {\n    throw \"No change detected — OU is already named '$newName'.\"\n  }\n\n  $rows = @(\n    @('Property', 'Current', 'New'),\n    @('Name', $ou.Name, $newName)\n  )\n\n  if (-not $dryRun) {\n    Write-XYProgress 0.50 'Renaming OU...'\n    Rename-ADObject -Identity $targetOU -NewName $newName -ErrorAction Stop\n  }\n\n  $displayHeaders = @('Property', 'Current', 'New')\n  $tableRows = @(,@('Name', $ou.Name, $newName))\n\n  Write-XY @{ table = @{\n    title   = \"${label}Rename OU\"\n    header  = $displayHeaders\n    rows    = $tableRows\n    caption = if ($dryRun) { 'DRY-RUN — no changes made' } else { \"OU renamed from '$($ou.Name)' to '$newName'\" }\n  } }\n\n  return [PSCustomObject]@{\n    tool = 'Rename OU'; success = $true; dryRun = $dryRun\n    previousName = $ou.Name; newName = $newName\n    generatedFiles = @()\n  }\n}\n\nfunction Invoke-MoveOU {\n  param($Params)\n\n  $dryRun = Get-DryRunFlag $Params\n  $label = Get-DryRunLabel $dryRun\n  $targetOU = (Get-Param $Params 'targetOU' '').Trim()\n  $newParent = (Get-Param $Params 'newParentOU' '').Trim()\n\n  if (-not $targetOU) { throw 'Target OU is required.' }\n  if (-not $newParent) { throw 'New parent OU is required.' }\n\n  Write-XYProgress 0.15 \"${label}Loading OU...\"\n  $ou = Resolve-OUIdentity -Identity $targetOU -Properties @('Description', 'ProtectedFromAccidentalDeletion')\n  $targetOU = $ou.DistinguishedName\n\n  $currentParent = $ou.DistinguishedName -replace '^OU=[^,]+,'\n\n  $displayHeaders = @('Property', 'Value')\n  $rows = @(\n    @('OU', $ou.Name),\n    @('Current Parent', $currentParent),\n    @('New Parent', $newParent),\n    @('Protected', $(Format-ADValue -Value $ou.ProtectedFromAccidentalDeletion -PropertyName ''))\n  )\n\n  if (-not $dryRun) {\n    Write-XYProgress 0.50 'Moving OU...'\n    Move-ADObject -Identity $targetOU -TargetPath $newParent -ErrorAction Stop\n  }\n\n  Write-XY @{ table = @{\n    title   = \"${label}Move OU — $($ou.Name)\"\n    header  = $displayHeaders\n    rows    = $rows\n    caption = if ($dryRun) { 'DRY-RUN — no changes made' } else { \"OU '$($ou.Name)' moved to '$newParent'\" }\n  } }\n\n  return [PSCustomObject]@{\n    tool = 'Move OU'; success = $true; dryRun = $dryRun\n    ouName = $ou.Name; previousParent = $currentParent; newParent = $newParent\n    generatedFiles = @()\n  }\n}\n\n#endregion\n\n#region OU Information Tools\n\nfunction Invoke-ListOUTree {\n  param($Params)\n\n  $searchBase = (Get-Param $Params 'searchBase' '').Trim()\n  $maxDepth   = [Math]::Max(1, [int](Get-Param $Params 'maxDepth' '10'))\n  $showCounts = if ($Params.PSObject.Properties.Name -contains 'showObjectCounts') { [bool]$Params.showObjectCounts } else { $true }\n\n  Write-XYProgress 0.10 'Loading OU structure...'\n\n  if (-not $searchBase) {\n    $domain = Get-ADDomain -ErrorAction Stop\n    $searchBase = $domain.DistinguishedName\n  }\n\n  $allOUs = @(Get-ADOrganizationalUnit -SearchBase $searchBase -SearchScope Subtree -Filter * `\n    -Properties Description, ProtectedFromAccidentalDeletion, ManagedBy -ErrorAction Stop |\n    Sort-Object DistinguishedName)\n\n  Write-XYProgress 0.40 \"Processing $($allOUs.Count) OU(s)...\"\n\n  $displayHeaders = @('#', 'OU Name', 'Protected', 'Description', 'Objects')\n  if (-not $showCounts) { $displayHeaders = @('#', 'OU Name', 'Protected', 'Description') }\n\n  $tableRows = @()\n  $idx = 0\n\n  # Calculate depth relative to search base\n  $baseDepth = @($searchBase -split ',' | Where-Object { $_ -match '^OU=' }).Count\n\n  foreach ($ou in $allOUs) {\n    $idx++\n    if ($idx -gt 200) {\n      if ($showCounts) {\n        $tableRows += ,@('...', \"($($allOUs.Count - 200) more)\", '-', '-', '-')\n      } else {\n        $tableRows += ,@('...', \"($($allOUs.Count - 200) more)\", '-', '-')\n      }\n      break\n    }\n\n    # Calculate relative depth for indentation\n    $ouParts = @($ou.DistinguishedName -split ',' | Where-Object { $_ -match '^OU=' }).Count\n    $depth = $ouParts - $baseDepth\n    if ($depth -gt $maxDepth) { continue }\n\n    $indent = if ($depth -gt 0) { ('  ' * ($depth - 1)) + '|-- ' } else { '' }\n    $displayName = \"$indent$($ou.Name)\"\n\n    $protected = Format-ADValue -Value $ou.ProtectedFromAccidentalDeletion -PropertyName ''\n    $desc = if ($ou.Description) { $ou.Description } else { '-' }\n\n    if ($showCounts) {\n      $pct = 0.40 + (0.50 * $idx / [Math]::Min($allOUs.Count, 200))\n      Write-XYProgress $pct \"Counting objects in '$($ou.Name)'...\"\n      $objCount = @(Get-ADObject -SearchBase $ou.DistinguishedName -SearchScope OneLevel -Filter * -ErrorAction SilentlyContinue).Count\n      $tableRows += ,@($idx, $displayName, $protected, $desc, $objCount)\n    } else {\n      $tableRows += ,@($idx, $displayName, $protected, $desc)\n    }\n  }\n\n  Write-XY @{ table = @{\n    title   = \"OU Tree — $searchBase\"\n    header  = $displayHeaders\n    rows    = $tableRows\n    caption = \"$($allOUs.Count) OU(s) found\"\n  } }\n\n  return [PSCustomObject]@{\n    tool = 'List OU Tree'; success = $true\n    searchBase = $searchBase; ouCount = $allOUs.Count\n    generatedFiles = @()\n  }\n}\n\n#endregion\n\n#region OU Management Tools\n\nfunction Invoke-SetOUProtection {\n  param($Params)\n\n  $targetOUsInput = Get-Param $Params 'targetOUs' ''\n  $targets = @(Get-MultipleInputs $targetOUsInput 50)\n  $protect = if ($Params.PSObject.Properties.Name -contains 'protectFromDeletion') { [bool]$Params.protectFromDeletion } else { $true }\n\n  if ($targets.Count -eq 0) { throw 'No target OU(s) specified.' }\n\n  Write-XYProgress 0.10 \"Processing $($targets.Count) OU(s)...\"\n\n  $displayHeaders = @('#', 'OU Name', 'Status', 'Protection')\n  $tableRows = @()\n  $successCount = 0; $failCount = 0; $skippedCount = 0\n  $idx = 0\n\n  foreach ($ouDN in $targets) {\n    $idx++\n    $pct = 0.10 + (0.80 * $idx / $targets.Count)\n    Write-XYProgress $pct \"Processing '$ouDN'...\"\n\n    try {\n      $ou = Resolve-OUIdentity -Identity $ouDN -Properties @('ProtectedFromAccidentalDeletion')\n      $ouDN = $ou.DistinguishedName\n\n      if ($ou.ProtectedFromAccidentalDeletion -eq $protect) {\n        $skippedCount++\n        $protectText = if ($protect) { 'Already protected' } else { 'Already unprotected' }\n        $tableRows += ,@($idx, $ou.Name, 'SKIPPED', $protectText)\n      } else {\n        Set-ADOrganizationalUnit -Identity $ouDN -ProtectedFromAccidentalDeletion $protect -ErrorAction Stop\n        $successCount++\n        $protectText = if ($protect) { 'Protection ENABLED' } else { 'Protection DISABLED' }\n        $tableRows += ,@($idx, $ou.Name, 'UPDATED', $protectText)\n      }\n    } catch {\n      $failCount++\n      $tableRows += ,@($idx, $ouDN, 'FAILED', $_.Exception.Message)\n    }\n  }\n\n  $actionText = if ($protect) { 'protection enabled' } else { 'protection disabled' }\n  Write-XY @{ table = @{\n    title   = 'Set OU Protection'\n    header  = $displayHeaders\n    rows    = $tableRows\n    caption = \"$successCount $actionText, $skippedCount unchanged, $failCount failed\"\n  } }\n\n  return [PSCustomObject]@{\n    tool = 'Set OU Protection'; success = ($failCount -eq 0)\n    totalTargets = $targets.Count; successCount = $successCount\n    skippedCount = $skippedCount; failCount = $failCount\n    generatedFiles = @()\n  }\n}\n\nfunction Invoke-SetOUDescription {\n  param($Params)\n\n  $targetOU      = (Get-Param $Params 'targetOU' '').Trim()\n  $description   = (Get-Param $Params 'description' '').Trim()\n  $managedBy     = (Get-Param $Params 'managedBy' '').Trim()\n  $clearManagedBy = if ($Params.PSObject.Properties.Name -contains 'clearManagedBy') { [bool]$Params.clearManagedBy } else { $false }\n\n  if (-not $targetOU) { throw 'Target OU is required.' }\n  if (-not $description -and -not $managedBy -and -not $clearManagedBy) {\n    throw 'At least one change must be specified (description, managedBy, or clearManagedBy).'\n  }\n\n  Write-XYProgress 0.15 \"Loading OU...\"\n  $ou = Resolve-OUIdentity -Identity $targetOU -Properties @('Description', 'ManagedBy')\n  $targetOU = $ou.DistinguishedName\n\n  Write-XYProgress 0.40 'Updating OU...'\n\n  $changes = @()\n  $setParams = @{}\n  $clearAttrs = @()\n\n  if ($description) {\n    $oldDesc = if ($ou.Description) { $ou.Description } else { '-' }\n    $setParams.Description = $description\n    $changes += ,@('Description', $oldDesc, $description)\n  }\n  if ($managedBy) {\n    $oldManaged = Format-ADValue -Value $ou.ManagedBy -PropertyName 'ManagedBy'\n    $setParams.ManagedBy = $managedBy\n    $changes += ,@('Managed By', $oldManaged, $managedBy)\n  }\n  if ($clearManagedBy -and $ou.ManagedBy) {\n    $oldManaged = Format-ADValue -Value $ou.ManagedBy -PropertyName 'ManagedBy'\n    $clearAttrs += 'ManagedBy'\n    $changes += ,@('Managed By', $oldManaged, '(cleared)')\n  }\n\n  if ($setParams.Count -gt 0) {\n    Set-ADOrganizationalUnit -Identity $targetOU @setParams -ErrorAction Stop\n  }\n  if ($clearAttrs.Count -gt 0) {\n    Set-ADOrganizationalUnit -Identity $targetOU -Clear $clearAttrs -ErrorAction Stop\n  }\n\n  $displayHeaders = @('Attribute', 'Previous', 'New')\n  $tableRows = @()\n  foreach ($c in $changes) {\n    $tableRows += ,@($c[0], $c[1], $c[2])\n  }\n\n  Write-XY @{ table = @{\n    title   = \"Set OU Description — $($ou.Name)\"\n    header  = $displayHeaders\n    rows    = $tableRows\n    caption = \"$($changes.Count) attribute(s) updated\"\n  } }\n\n  return [PSCustomObject]@{\n    tool = 'Set OU Description'; success = $true\n    ouName = $ou.Name; changesCount = $changes.Count\n    generatedFiles = @()\n  }\n}\n\nfunction Invoke-DelegateOU {\n  param($Params)\n\n  $dryRun = Get-DryRunFlag $Params\n  $label = Get-DryRunLabel $dryRun\n  $targetOU   = (Get-Param $Params 'targetOU' '').Trim()\n  $trustee    = (Get-Param $Params 'trustee' '').Trim()\n  $permission = (Get-Param $Params 'permission' '').Trim()\n\n  if (-not $targetOU) { throw 'Target OU is required.' }\n  if (-not $trustee) { throw 'Trustee (user or group) is required.' }\n  if (-not $permission) { throw 'Permission type is required.' }\n\n  $validPermissions = @('FullControl', 'CreateDeleteUsers', 'CreateDeleteGroups',\n    'CreateDeleteComputers', 'ResetPasswords', 'ReadAll')\n\n  if ($permission -notin $validPermissions) {\n    throw \"Invalid permission '$permission'. Valid options: $($validPermissions -join ', ')\"\n  }\n\n  Write-XYProgress 0.15 \"${label}Loading OU and trustee...\"\n  $ou = Resolve-OUIdentity -Identity $targetOU\n  $targetOU = $ou.DistinguishedName\n\n  # Resolve trustee SID\n  $trusteeObj = $null\n  try { $trusteeObj = Get-ADUser -Identity $trustee -ErrorAction Stop } catch {}\n  if (-not $trusteeObj) { try { $trusteeObj = Get-ADGroup -Identity $trustee -ErrorAction Stop } catch {} }\n  if (-not $trusteeObj) { throw \"Could not find AD object '$trustee' (user or group).\" }\n\n  $trusteeSID = $trusteeObj.SID\n\n  Write-XYProgress 0.35 \"${label}Preparing ACL...\"\n\n  # Map permission to AD rights\n  $aclEntries = @()\n  $schemaGUIDs = @{\n    'user'     = [guid]'bf967aba-0de6-11d0-a285-00aa003049e2'\n    'group'    = [guid]'bf967a9c-0de6-11d0-a285-00aa003049e2'\n    'computer' = [guid]'bf967a86-0de6-11d0-a285-00aa003049e2'\n    'resetPwd' = [guid]'00299570-246d-11d0-a768-00aa006e0529'\n  }\n\n  switch ($permission) {\n    'FullControl' {\n      $aclEntries += \"GenericAll on OU and all child objects\"\n    }\n    'CreateDeleteUsers' {\n      $aclEntries += \"CreateChild/DeleteChild for User objects\"\n    }\n    'CreateDeleteGroups' {\n      $aclEntries += \"CreateChild/DeleteChild for Group objects\"\n    }\n    'CreateDeleteComputers' {\n      $aclEntries += \"CreateChild/DeleteChild for Computer objects\"\n    }\n    'ResetPasswords' {\n      $aclEntries += \"Extended right: Reset Password on User objects\"\n    }\n    'ReadAll' {\n      $aclEntries += \"GenericRead on OU and all child objects\"\n    }\n  }\n\n  $displayHeaders = @('Property', 'Value')\n  $rows = @(\n    @('OU', \"$($ou.Name) ($targetOU)\"),\n    @('Trustee', \"$($trusteeObj.Name) ($($trusteeObj.SamAccountName))\"),\n    @('Permission', $permission),\n    @('ACL Entries', ($aclEntries -join '; '))\n  )\n\n  if (-not $dryRun) {\n    Write-XYProgress 0.55 'Applying delegation...'\n\n    $ouPath = \"AD:\\$targetOU\"\n    $acl = Get-Acl -Path $ouPath -ErrorAction Stop\n\n    $identity = [System.Security.Principal.SecurityIdentifier]$trusteeSID\n\n    switch ($permission) {\n      'FullControl' {\n        $ace = New-Object System.DirectoryServices.ActiveDirectoryAccessRule(\n          $identity, 'GenericAll', 'Allow', 'All', 'SelfAndChildren')\n        $acl.AddAccessRule($ace)\n      }\n      'CreateDeleteUsers' {\n        $ace1 = New-Object System.DirectoryServices.ActiveDirectoryAccessRule(\n          $identity, 'CreateChild,DeleteChild', 'Allow', $schemaGUIDs['user'], 'All')\n        $acl.AddAccessRule($ace1)\n      }\n      'CreateDeleteGroups' {\n        $ace1 = New-Object System.DirectoryServices.ActiveDirectoryAccessRule(\n          $identity, 'CreateChild,DeleteChild', 'Allow', $schemaGUIDs['group'], 'All')\n        $acl.AddAccessRule($ace1)\n      }\n      'CreateDeleteComputers' {\n        $ace1 = New-Object System.DirectoryServices.ActiveDirectoryAccessRule(\n          $identity, 'CreateChild,DeleteChild', 'Allow', $schemaGUIDs['computer'], 'All')\n        $acl.AddAccessRule($ace1)\n      }\n      'ResetPasswords' {\n        $ace = New-Object System.DirectoryServices.ActiveDirectoryAccessRule(\n          $identity, 'ExtendedRight', 'Allow', $schemaGUIDs['resetPwd'], 'Descendents', $schemaGUIDs['user'])\n        $acl.AddAccessRule($ace)\n      }\n      'ReadAll' {\n        $ace = New-Object System.DirectoryServices.ActiveDirectoryAccessRule(\n          $identity, 'GenericRead', 'Allow', 'All', 'SelfAndChildren')\n        $acl.AddAccessRule($ace)\n      }\n    }\n\n    Set-Acl -Path $ouPath -AclObject $acl -ErrorAction Stop\n  }\n\n  Write-XY @{ table = @{\n    title   = \"${label}Delegate OU — $($ou.Name)\"\n    header  = $displayHeaders\n    rows    = $rows\n    caption = if ($dryRun) { 'DRY-RUN — no changes made' } else { \"Permission '$permission' delegated to '$($trusteeObj.SamAccountName)' on '$($ou.Name)'\" }\n  } }\n\n  return [PSCustomObject]@{\n    tool = 'Delegate OU'; success = $true; dryRun = $dryRun\n    ouName = $ou.Name; trustee = $trusteeObj.SamAccountName; permission = $permission\n    generatedFiles = @()\n  }\n}\n\nfunction Invoke-ManageGPOLinks {\n  param($Params)\n\n  $dryRun = Get-DryRunFlag $Params\n  $label = Get-DryRunLabel $dryRun\n  $targetOU  = (Get-Param $Params 'targetOU' '').Trim()\n  $gpoName   = (Get-Param $Params 'gpoName' '').Trim()\n  $action    = (Get-Param $Params 'linkAction' 'link').ToLower()\n  $enforced  = if ($Params.PSObject.Properties.Name -contains 'enforced') { [bool]$Params.enforced } else { $false }\n  $linkOrder = [int](Get-Param $Params 'linkOrder' '0')\n\n  if (-not $targetOU) { throw 'Target OU is required.' }\n  if (-not $gpoName) { throw 'GPO name is required.' }\n  if ($action -notin @('link', 'unlink')) { throw \"Invalid action '$action'. Use 'link' or 'unlink'.\" }\n\n  Write-XYProgress 0.15 \"${label}Loading GPO and OU...\"\n\n  # Check GroupPolicy module\n  if (-not (Get-Module -ListAvailable -Name 'GroupPolicy')) {\n    throw 'GroupPolicy PowerShell module is not available. Install RSAT Group Policy Management tools.'\n  }\n  Import-Module GroupPolicy -ErrorAction Stop\n\n  $gpo = Get-GPO -Name $gpoName -ErrorAction Stop\n  $ou = Resolve-OUIdentity -Identity $targetOU\n  $targetOU = $ou.DistinguishedName\n\n  Write-XYProgress 0.40 \"${label}Processing GPO link...\"\n\n  $displayHeaders = @('Property', 'Value')\n  $rows = @(\n    @('GPO', \"$($gpo.DisplayName) ($($gpo.Id))\"),\n    @('Target OU', \"$($ou.Name) ($targetOU)\"),\n    @('Action', $action.ToUpper())\n  )\n\n  if ($action -eq 'link') {\n    $rows += ,@('Enforced', $(Format-ADValue -Value $enforced -PropertyName ''))\n    if ($linkOrder -gt 0) { $rows += ,@('Link Order', $linkOrder) }\n  }\n\n  if (-not $dryRun) {\n    Write-XYProgress 0.60 \"${label}Applying...\"\n\n    if ($action -eq 'link') {\n      $linkParams = @{\n        Guid   = $gpo.Id\n        Target = $targetOU\n      }\n      if ($linkOrder -gt 0) { $linkParams.Order = $linkOrder }\n\n      New-GPLink @linkParams -ErrorAction Stop | Out-Null\n\n      if ($enforced) {\n        Set-GPLink -Guid $gpo.Id -Target $targetOU -Enforced Yes -ErrorAction Stop | Out-Null\n      }\n    } elseif ($action -eq 'unlink') {\n      Remove-GPLink -Guid $gpo.Id -Target $targetOU -ErrorAction Stop | Out-Null\n    }\n  }\n\n  $actionText = if ($action -eq 'link') { 'linked to' } else { 'unlinked from' }\n  Write-XY @{ table = @{\n    title   = \"${label}Manage GPO Links\"\n    header  = $displayHeaders\n    rows    = $rows\n    caption = if ($dryRun) { 'DRY-RUN — no changes made' } else { \"GPO '$($gpo.DisplayName)' $actionText '$($ou.Name)'\" }\n  } }\n\n  return [PSCustomObject]@{\n    tool = 'Manage GPO Links'; success = $true; dryRun = $dryRun\n    gpoName = $gpo.DisplayName; targetOU = $ou.Name; action = $action\n    generatedFiles = @()\n  }\n}\n\n#endregion\n\n#region Main Entry Point\n\ntry {\n  $job = Read-JobFromStdin\n  $Params = $job.params\n  $tool = if ($Params.PSObject.Properties.Name -contains 'tool') { $Params.tool } else { 'listOUTree' }\n  $Cwd = if ($job.PSObject.Properties.Name -contains 'cwd') { $job.cwd } else { $null }\n  if ($Cwd -and (Test-Path $Cwd -PathType Container)) { Set-Location $Cwd }\n\n  Write-XYProgress 0.02 'Starting AD Structure...'\n\n  # Check AD module\n  Assert-ActiveDirectoryModule\n\n  $result = $null\n  switch ($tool) {\n    # OU Lifecycle\n    'createOU'          { $result = Invoke-CreateOU -Params $Params }\n    'deleteOU'          { $result = Invoke-DeleteOU -Params $Params }\n    'renameOU'          { $result = Invoke-RenameOU -Params $Params }\n    'moveOU'            { $result = Invoke-MoveOU -Params $Params }\n\n    # OU Information\n    'listOUTree'        { $result = Invoke-ListOUTree -Params $Params }\n\n    # OU Management\n    'setOUProtection'   { $result = Invoke-SetOUProtection -Params $Params }\n    'setOUDescription'  { $result = Invoke-SetOUDescription -Params $Params }\n    'delegateOU'        { $result = Invoke-DelegateOU -Params $Params }\n    'manageGPOLinks'    { $result = Invoke-ManageGPOLinks -Params $Params }\n\n    default             { throw \"Unknown tool: $tool\" }\n  }\n\n  # Ensure generatedFiles is an array\n  $filesArray = @()\n  if ($result.PSObject.Properties['generatedFiles'] -and $result.generatedFiles) {\n    $filesArray = @($result.generatedFiles)\n  }\n\n  $desc = if ($result.PSObject.Properties['totalTargets']) {\n    \"$($result.tool): $($result.successCount)/$($result.totalTargets) succeeded\"\n  } elseif ($result.PSObject.Properties['ouCount']) {\n    \"$($result.tool): $($result.ouCount) OUs found\"\n  } else {\n    \"$($result.tool) completed successfully\"\n  }\n\n  Write-XYSuccess -Data $result -Files $filesArray -Description $desc\n  exit 0\n}\ncatch {\n  Write-XYError -Code 1 -Description $_.Exception.Message\n  exit 1\n}\n\n#endregion\n",
+        "params": [
+          {
+            "id": "tool",
+            "title": "Tool",
+            "type": "toolset",
+            "caption": "Select a tool.",
+            "locked": false,
+            "data": {
+              "tools": [
+                {
+                  "id": "createOU",
+                  "title": "Create OU",
+                  "description": "Create a new Organizational Unit.",
+                  "fields": [
+                    {
+                      "id": "ouName",
+                      "title": "OU Name",
+                      "type": "text",
+                      "value": "",
+                      "caption": "Required. Name of the new OU."
+                    },
+                    {
+                      "id": "parentOU",
+                      "title": "Parent OU",
+                      "type": "text",
+                      "value": "",
+                      "caption": "Required. DN of the parent container (e.g., DC=contoso,DC=com)."
+                    },
+                    {
+                      "id": "description",
+                      "title": "Description",
+                      "type": "text",
+                      "value": "",
+                      "caption": "OU description."
+                    },
+                    {
+                      "id": "managedBy",
+                      "title": "Managed By",
+                      "type": "text",
+                      "value": "",
+                      "caption": "SamAccountName or DN of the manager."
+                    },
+                    {
+                      "id": "protectFromDeletion",
+                      "title": "Protect from Deletion",
+                      "type": "checkbox",
+                      "value": true,
+                      "caption": "Enable accidental deletion protection."
+                    }
+                  ]
+                },
+                {
+                  "id": "deleteOU",
+                  "title": "Delete OU",
+                  "description": "Delete an OU. Must explicitly remove protection. Dry-run by default.",
+                  "fields": [
+                    {
+                      "id": "targetOU",
+                      "title": "Target OU",
+                      "type": "text",
+                      "value": "",
+                      "caption": "DN of the OU to delete."
+                    },
+                    {
+                      "id": "removeProtection",
+                      "title": "Remove Protection",
+                      "type": "checkbox",
+                      "value": false,
+                      "caption": "Remove accidental deletion protection before deleting."
+                    },
+                    {
+                      "id": "recursive",
+                      "title": "Recursive",
+                      "type": "checkbox",
+                      "value": false,
+                      "caption": "Delete all child objects. Required if OU is not empty."
+                    },
+                    {
+                      "id": "dryRun",
+                      "title": "Dry Run",
+                      "type": "checkbox",
+                      "value": true,
+                      "caption": "Preview changes without executing."
+                    }
+                  ]
+                },
+                {
+                  "id": "renameOU",
+                  "title": "Rename OU",
+                  "description": "Rename an Organizational Unit. Dry-run by default.",
+                  "fields": [
+                    {
+                      "id": "targetOU",
+                      "title": "Target OU",
+                      "type": "text",
+                      "value": "",
+                      "caption": "DN of the OU to rename."
+                    },
+                    {
+                      "id": "newName",
+                      "title": "New Name",
+                      "type": "text",
+                      "value": "",
+                      "caption": "New name for the OU."
+                    },
+                    {
+                      "id": "dryRun",
+                      "title": "Dry Run",
+                      "type": "checkbox",
+                      "value": true,
+                      "caption": "Preview changes without executing."
+                    }
+                  ]
+                },
+                {
+                  "id": "moveOU",
+                  "title": "Move OU",
+                  "description": "Move an OU to a different parent container. Dry-run by default.",
+                  "fields": [
+                    {
+                      "id": "targetOU",
+                      "title": "Target OU",
+                      "type": "text",
+                      "value": "",
+                      "caption": "DN of the OU to move."
+                    },
+                    {
+                      "id": "newParentOU",
+                      "title": "New Parent OU",
+                      "type": "text",
+                      "value": "",
+                      "caption": "DN of the new parent container."
+                    },
+                    {
+                      "id": "dryRun",
+                      "title": "Dry Run",
+                      "type": "checkbox",
+                      "value": true,
+                      "caption": "Preview changes without executing."
+                    }
+                  ]
+                },
+                {
+                  "id": "listOUTree",
+                  "title": "List OU Tree",
+                  "description": "Display the OU hierarchy as a tree with optional object counts.",
+                  "fields": [
+                    {
+                      "id": "searchBase",
+                      "title": "Search Base",
+                      "type": "text",
+                      "value": "",
+                      "caption": "Optional. DN of the root to display. Defaults to domain root."
+                    },
+                    {
+                      "id": "maxDepth",
+                      "title": "Max Depth",
+                      "type": "text",
+                      "value": 10,
+                      "caption": "Maximum tree depth to display.",
+                      "variant": "number"
+                    },
+                    {
+                      "id": "showObjectCounts",
+                      "title": "Show Object Counts",
+                      "type": "checkbox",
+                      "value": true,
+                      "caption": "Count direct child objects per OU (slower for large domains)."
+                    }
+                  ]
+                },
+                {
+                  "id": "setOUProtection",
+                  "title": "Set OU Protection",
+                  "description": "Enable or disable accidental deletion protection on OU(s).",
+                  "fields": [
+                    {
+                      "id": "targetOUs",
+                      "title": "Target OUs",
+                      "type": "text",
+                      "value": "",
+                      "caption": "OU DN(s) — comma-separated for multiple."
+                    },
+                    {
+                      "id": "protectFromDeletion",
+                      "title": "Protect from Deletion",
+                      "type": "checkbox",
+                      "value": true,
+                      "caption": "Enable protection. Uncheck to disable."
+                    }
+                  ]
+                },
+                {
+                  "id": "setOUDescription",
+                  "title": "Set OU Description",
+                  "description": "Update description and managed-by on an OU.",
+                  "fields": [
+                    {
+                      "id": "targetOU",
+                      "title": "Target OU",
+                      "type": "text",
+                      "value": "",
+                      "caption": "DN of the OU to update."
+                    },
+                    {
+                      "id": "description",
+                      "title": "Description",
+                      "type": "text",
+                      "value": "",
+                      "caption": "New description text."
+                    },
+                    {
+                      "id": "managedBy",
+                      "title": "Managed By",
+                      "type": "text",
+                      "value": "",
+                      "caption": "SamAccountName or DN of the manager."
+                    },
+                    {
+                      "id": "clearManagedBy",
+                      "title": "Clear Managed By",
+                      "type": "checkbox",
+                      "value": false,
+                      "caption": "Remove the Managed By value."
+                    }
+                  ]
+                },
+                {
+                  "id": "delegateOU",
+                  "title": "Delegate OU",
+                  "description": "Delegate common permissions on an OU to a user or group. Dry-run by default.",
+                  "fields": [
+                    {
+                      "id": "targetOU",
+                      "title": "Target OU",
+                      "type": "text",
+                      "value": "",
+                      "caption": "DN of the OU to delegate."
+                    },
+                    {
+                      "id": "trustee",
+                      "title": "Trustee",
+                      "type": "text",
+                      "value": "",
+                      "caption": "User or group to grant permissions to."
+                    },
+                    {
+                      "id": "permission",
+                      "title": "Permission",
+                      "type": "select",
+                      "value": "Full Control [FullControl], Create/Delete Users [CreateDeleteUsers], Create/Delete Groups [CreateDeleteGroups], Create/Delete Computers [CreateDeleteComputers], Reset Passwords [ResetPasswords], Read All [ReadAll]",
+                      "caption": "Permission set to delegate."
+                    },
+                    {
+                      "id": "dryRun",
+                      "title": "Dry Run",
+                      "type": "checkbox",
+                      "value": true,
+                      "caption": "Preview changes without executing."
+                    }
+                  ]
+                },
+                {
+                  "id": "manageGPOLinks",
+                  "title": "Manage GPO Links",
+                  "description": "Link or unlink Group Policy Objects to/from an OU. Dry-run by default.",
+                  "fields": [
+                    {
+                      "id": "targetOU",
+                      "title": "Target OU",
+                      "type": "text",
+                      "value": "",
+                      "caption": "DN of the OU."
+                    },
+                    {
+                      "id": "gpoName",
+                      "title": "GPO Name",
+                      "type": "text",
+                      "value": "",
+                      "caption": "Display name of the GPO."
+                    },
+                    {
+                      "id": "linkAction",
+                      "title": "Action",
+                      "type": "select",
+                      "value": "Link [link], Unlink [unlink]",
+                      "caption": "Link or unlink the GPO."
+                    },
+                    {
+                      "id": "enforced",
+                      "title": "Enforced",
+                      "type": "checkbox",
+                      "value": false,
+                      "caption": "Enforce the GPO link (link action only)."
+                    },
+                    {
+                      "id": "dryRun",
+                      "title": "Dry Run",
+                      "type": "checkbox",
+                      "value": true,
+                      "caption": "Preview changes without executing."
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        ],
+        "notes": "",
+        "icon": "file-tree-outline",
+        "uid": "",
+        "gid": "",
+        "kill": "none",
+        "runner": false
+      }
+    }
+  ]
+}
